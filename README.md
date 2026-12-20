@@ -34,7 +34,7 @@ pip install "git+https://github.com/haidernawaz/research-os-lab.git"
 ```
 
 In a notebook cell, put `!` in front of the command. To pin a version, add a tag or commit:
-`git+https://github.com/haidernawaz/research-os-lab.git@v0.1.0`.
+`git+https://github.com/haidernawaz/research-os-lab.git@v0.2.0`.
 
 ## Configure: `LAB_API_URL` and `LAB_API_KEY`
 
@@ -89,6 +89,7 @@ run = lab.init(
     notes="baseline, seed 0",       # optional
     paper_title="...", paper_url="https://arxiv.org/abs/...",   # optional, stored on the project
     # platform="kaggle", gpu="A100", # override detection if you like
+    # notify=False,                  # no alert emails for this run (see below)
 )
 
 run.log({"train/loss": loss.item(), "lr": scheduler.get_last_lr()[0]}, step=global_step)
@@ -125,6 +126,17 @@ While a run is active:
 - In **scripts**, the same happens through `sys.excepthook`.
 - **Stopping a cell** (KeyboardInterrupt) marks the run as error with the traceback
   `"Interrupted by user"`.
+
+### `notify=False`: no alert emails for this run
+
+```python
+run = lab.init(project="MDocAgent", name="quick-sanity-check", notify=False)
+```
+
+The run is tracked as usual (metrics, heartbeats, status), but no FINISHED, ERROR, DEAD or
+REVIVED email is sent for it. The server still records each alert as *muted*, so the dashboard
+shows what would have been sent. You can switch alerts back on for the run from its dashboard page.
+Older servers ignore the field.
 
 ### `capture_exceptions=False` while debugging
 

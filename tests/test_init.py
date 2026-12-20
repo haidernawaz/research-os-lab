@@ -61,6 +61,7 @@ def test_full_flow():
         "platform": "kaggle",
         "gpu": "Tesla T4 x2",
         "config": {"lr": 1e-4, "batch_size": 8},
+        "notify": True,
     }
     assert responses.calls[0].request.headers["X-API-Key"] == KEY
     assert paths() == ["/api/runs/start", f"/api/runs/{run.id}/log", f"/api/runs/{run.id}/finish"]
@@ -122,6 +123,8 @@ def test_env_vars_are_used(monkeypatch):
         ({"project": "p" * 201, "name": "r"}, "at most 200"),
         ({"project": "p", "name": "r", "platform": "aws"}, "platform must be one of"),
         ({"project": "p", "name": "r", "config": [1]}, "config must be a dict"),
+        ({"project": "p", "name": "r", "notify": "no"}, "notify must be True or False"),
+        ({"project": "p", "name": "r", "notify": 0}, "notify must be True or False"),
     ],
 )
 def test_bad_arguments_raise_value_error(kwargs, match):
@@ -148,3 +151,17 @@ def test_no_gpu_means_no_gpu_field():
     run = lab.init("p", "r", api_url=URL, api_key=KEY, platform="local", capture_exceptions=False)
     run.finish()
     assert "gpu" not in body(responses.calls[0])
+
+
+@responses.activate
+def test_notify_false_is_sent_with_start():
+    responses.post(f"{URL}/api/runs/start", json={"status": "running", "created": True}, status=201)
+    responses.post(re.compile(rf"{URL}/api/runs/[^/]+/finish"), json={"notification": "muted"})
+    run = lab.init(project="p", name="quiet", api_url=URL, api_key=KEY, notify=False, capture_exceptions=False)
+    run.finish()
+    assert body(responses.calls[0])["notify"] is False
+    assert run.status == "finished"
+
+
+def test_version():
+    assert lab.__version__ == "0.2.0"

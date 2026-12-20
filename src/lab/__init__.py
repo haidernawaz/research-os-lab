@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from lab.config import ConfigError, resolve  # noqa: E402
 from lab.environment import detect_gpu, detect_platform  # noqa: E402
@@ -49,6 +49,7 @@ def init(
     api_url: Optional[str] = None,
     api_key: Optional[str] = None,
     capture_exceptions: bool = True,
+    notify: bool = True,
 ) -> Run:
     """Start a tracked run and return it.
 
@@ -58,6 +59,9 @@ def init(
 
     capture_exceptions=False: do not mark the run as failed when a notebook cell
     (or the script) raises, e.g. while debugging interactively.
+
+    notify=False: no alert emails for this run (FINISHED, ERROR, DEAD, REVIVED).
+    The run is tracked as usual and the dashboard lists its alerts as muted.
     """
     cfg = resolve(api_url, api_key)
     project = _text("project", project, 200)  # type: ignore[assignment]
@@ -66,12 +70,15 @@ def init(
         raise ValueError("lab.init(): config must be a dict")
     if platform is not None and platform not in _PLATFORMS:
         raise ValueError(f"lab.init(): platform must be one of {_PLATFORMS}")
+    if not isinstance(notify, bool):
+        raise ValueError("lab.init(): notify must be True or False")
 
     payload: Dict[str, Any] = {
         "project": project,
         "name": name,
         "platform": platform or detect_platform(),
         "config": config or {},
+        "notify": notify,
     }
     detected_gpu = gpu if gpu is not None else detect_gpu()
     for key, value, limit in [
