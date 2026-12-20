@@ -1,3 +1,182 @@
 # research-os-lab
 
-Python client (`import lab`) for a Research OS server. Full docs follow.
+`import lab`: send experiment metrics from **Colab**, **Kaggle** or local scripts to a
+[Research OS](#server) server. You get live tracking and an alert when a run finishes or crashes.
+
+```python
+import lab
+
+run = lab.init(project="MDocAgent", name="papertab-t4-run1",
+               config={"lr": 1e-4, "batch_size": 8})
+for epoch in range(epochs):
+    ...
+    run.log({"loss": 0.42, "acc": 0.81}, step=epoch)
+run.finish()
+```
+
+**The one promise: the SDK never crashes or slows down your training.** `log()` only appends to
+an in-memory buffer and returns. All network traffic runs on background threads. If the server
+is slow, down or rejects a request, you get a warning and training goes on.
+
+- Python 3.9+, one dependency (`requests`)
+- Platform (`colab` / `kaggle` / `local`) and GPU name detected automatically
+- Metrics are batched (every 10 s or 500 metrics). A heartbeat goes out every 60 s on its own thread.
+- Retries with exponential backoff on network errors and 5xx. No retry on 4xx.
+- Survives a server outage: an offline run keeps buffering and reconnects with the same run id.
+- Uncaught exceptions, in notebook cells or scripts, are reported with their traceback.
+
+---
+
+## Install
+
+```bash
+pip install "git+https://github.com/<user>/<repo>.git#subdirectory=python-sdk"
+```
+
+In a notebook cell, put `!` in front of the command. If the package is at the root of its own
+repository, drop `#subdirectory=python-sdk`.
+
+## Configure: `LAB_API_URL` and `LAB_API_KEY`
+
+`LAB_API_URL` is your server's base URL (for example `https://your-app.vercel.app`; a trailing `/`
+or `/api` is fine). `LAB_API_KEY` is the server's notebook API key. Each value is looked up in
+this order, and the first one found wins:
+
+1. Arguments: `lab.init(..., api_url="...", api_key="...")`
+2. Environment variables `LAB_API_URL`, `LAB_API_KEY`
+3. Colab Secrets
+4. Kaggle Secrets
+
+If either value is missing, `lab.init()` raises `lab.ConfigError` before training starts. The
+message lists every place it looked and why each one failed.
+
+### Colab Secrets
+
+1. Open the 🔑 **Secrets** panel in the left sidebar.
+2. *Add new secret*: name `LAB_API_URL`, value `https://your-app.vercel.app`.
+3. Add `LAB_API_KEY` the same way.
+4. Turn on the **Notebook access** toggle for both. Without it, Colab refuses to give the value to
+   the notebook, and `ConfigError` says so.
+
+Secrets belong to your Google account, so every notebook can use them once access is on.
+
+### Kaggle Secrets
+
+1. In the notebook editor: **Add-ons → Secrets → Add a new secret**, once for `LAB_API_URL` and
+   once for `LAB_API_KEY`.
+2. Tick both secrets so they are **attached to this notebook**.
+3. **Turn Internet on:** *Settings* (right panel) → **Internet** → *On*. Kaggle notebooks start
+   with internet off, and then nothing can reach your server: `pip install` from GitHub fails and
+   the run stays offline. Internet needs a phone-verified Kaggle account.
+
+### Local / scripts
+
+```bash
+export LAB_API_URL=https://your-app.vercel.app
+read -rsp "LAB_API_KEY: " LAB_API_KEY && export LAB_API_KEY   # typed, not saved in shell history
+python train.py
+```
+
+Never hard-code the key in a notebook or script you share.
+
+## Usage
+
+```python
+run = lab.init(
+    project="MDocAgent",            # created on the server if new
+    name="papertab-t4-run1",
+    config={"lr": 1e-4},            # any JSON-able dict; Paths, numpy values etc. are converted
+    notes="baseline, seed 0",       # optional
+    paper_title="...", paper_url="https://arxiv.org/abs/...",   # optional, stored on the project
+    # platform="kaggle", gpu="A100", # override detection if you like
+)
+
+run.log({"train/loss": loss.item(), "lr": scheduler.get_last_lr()[0]}, step=global_step)
+run.finish()
+```
+
+- **`step`** is optional. Without it a counter goes up by one per `log()` call. If you pass it,
+  it must be a whole number ≥ 0.
+- **Values** can be Python numbers, numpy scalars or 1-element tensors. Prefer `loss.item()`
+  yourself: passing a CUDA tensor makes the SDK call `.item()`, which waits for the GPU.
+- **NaN and ±inf** are skipped, with one warning per metric name.
+- **`finish()` / `error()`** flush the buffer first. They wait at most 30 s if the server is
+  unreachable. Calling either a second time does nothing.
+- **`run.status`** is `None` while running, then `"finished"` or `"error"`. `run.offline` is
+  `True` until the server has acknowledged the run.
+
+### Context manager
+
+```python
+with lab.init(project="MDocAgent", name="run2", config=cfg) as run:
+    train(run)
+```
+
+If the block raises, the run is marked **error** with the traceback, and the exception is
+re-raised as usual. Otherwise it is marked **finished**.
+
+### Exceptions and interrupts
+
+While a run is active:
+
+- In **Colab/Kaggle/Jupyter**, an uncaught exception in any cell marks the run as error and
+  sends the traceback. The normal traceback is still shown. Notebooks never call
+  `sys.excepthook`, so the SDK uses IPython's `set_custom_exc`.
+- In **scripts**, the same happens through `sys.excepthook`.
+- **Stopping a cell** (KeyboardInterrupt) marks the run as error with the traceback
+  `"Interrupted by user"`.
+
+### `capture_exceptions=False` while debugging
+
+Error is a final status. With the default `capture_exceptions=True`, an unrelated exception in a
+cell, such as a typo or a failed plot, ends the run you are tracking. While you are debugging
+interactively and expect exceptions, turn it off:
+
+```python
+run = lab.init(project="MDocAgent", name="debug-session", capture_exceptions=False)
+# ...cells may raise freely; the run stays "running"...
+run.finish()          # or run.error("what went wrong") yourself
+```
+
+The context manager still reports exceptions raised inside its `with` block, whatever this
+setting is.
+
+### Logging
+
+The SDK uses the standard `logging` logger named `lab`. Warnings appear in the notebook output
+by default. To see informational messages too, such as "run marked finished":
+
+```python
+import logging
+logging.getLogger("lab").setLevel(logging.INFO)
+```
+
+## What happens when the server is down
+
+| Situation | What the SDK does |
+|---|---|
+| Server unreachable at `init()` | One quick try (≤ 10 s), then **offline** with a warning. Metrics keep buffering, and start is retried every 60 s with the **same client-generated run id**, so a retry never creates a duplicate run. |
+| Network error / 5xx while sending | 3 attempts with exponential backoff (1 s, 2 s + jitter). Then the batch is kept and retried on the next flush. |
+| 4xx (bad key, bad data) | No retry, just a warning. A 401 turns tracking off for this run. |
+| Outage longer than the buffer | Up to 100,000 metrics are kept, then the oldest are dropped (one warning). |
+| `finish()` while unreachable | Gives up after 30 s. The run shows as *dead* once its heartbeats stop. |
+
+## Server
+
+The server side is a small Next.js API (`/api/runs/start`, `/log`, `/heartbeat`, `/finish`,
+`/error`, all protected by an `X-API-Key` header). The SDK sends a UUID `id` with `start`, so the
+call is idempotent. No URL or key is built into this package.
+
+## Development
+
+```bash
+pip install -e ".[test]"
+pytest
+```
+
+The tests fake HTTP with `responses` or an in-process fake server, and run in a few seconds. See
+`examples/colab_example.ipynb` for a runnable notebook.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
