@@ -21,6 +21,10 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
+[project.urls]
+Homepage = "https://github.com/haidernawaz/research-os-lab"
+Issues = "https://github.com/haidernawaz/research-os-lab/issues"
+
 [project.optional-dependencies]
 test = ["pytest>=7", "responses>=0.23", "ipython>=8"]
 

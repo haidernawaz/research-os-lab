@@ -30,11 +30,11 @@ is slow, down or rejects a request, you get a warning and training goes on.
 ## Install
 
 ```bash
-pip install "git+https://github.com/<user>/<repo>.git#subdirectory=python-sdk"
+pip install "git+https://github.com/haidernawaz/research-os-lab.git"
 ```
 
-In a notebook cell, put `!` in front of the command. If the package is at the root of its own
-repository, drop `#subdirectory=python-sdk`.
+In a notebook cell, put `!` in front of the command. To pin a version, add a tag or commit:
+`git+https://github.com/haidernawaz/research-os-lab.git@v0.1.0`.
 
 ## Configure: `LAB_API_URL` and `LAB_API_KEY`
 
