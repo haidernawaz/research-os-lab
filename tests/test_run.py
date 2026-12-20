@@ -630,3 +630,24 @@ def test_finish_waits_for_a_batch_that_is_in_flight(caplog):
     # What the server holds the moment finish() returns (daemon threads die with the process).
     assert [m[1:] for m in server.delivered()] == [("loss", 0.5)]
     assert server.of("finish")
+
+
+def test_log_converts_values_outside_the_lock():
+    """A slow .item() (GPU sync) must not keep the flush/heartbeat threads out of the buffer lock."""
+    server = FakeServer()
+    run = make_run(server)
+
+    class Slow:
+        def item(self):
+            time.sleep(0.6)
+            return 1.0
+
+    t = threading.Thread(target=lambda: run.log({"loss": Slow()}))
+    t.start()
+    time.sleep(0.15)  # log() is inside item() now
+    t0 = time.monotonic()
+    run._take_batch()  # what the flush thread does first
+    waited = time.monotonic() - t0
+    t.join()
+    run.finish()
+    assert waited < 0.3, f"another thread waited {waited:.2f}s for the lock while log() converted a value"

@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 import weakref
-from typing import Any, Callable, Deque, Dict, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Set, Tuple
 
 from lab import hooks
 from lab.environment import SystemSampler
@@ -190,35 +190,42 @@ class Run:
             if not isinstance(metrics, Mapping):
                 self._warn("log_type", f"log() expects a dict of metrics, got {type(metrics).__name__}; ignored")
                 return
+            if self._closing:  # quick check; repeated under the lock below
+                self._warn("log_closed", "log() after finish()/error() is ignored")
+                return
+            # Convert and validate outside the lock: value.item() on a CUDA tensor waits for
+            # the GPU, and the flush and heartbeat threads must not wait behind that.
+            explicit_step: Optional[int] = None
+            if step is not None:
+                try:
+                    explicit_step = _to_step(step)
+                except (TypeError, ValueError) as err:
+                    self._warn(f"step:{step!r}", f"invalid step {step!r} ({err}); these metrics were skipped")
+                    return
+            points: List[Tuple[str, float]] = []
+            for raw_key, raw_value in metrics.items():
+                key = str(raw_key).strip()
+                if not key or len(key) > MAX_KEY_LEN:
+                    self._warn(f"key:{key[:50]}", f"metric key must be 1-{MAX_KEY_LEN} characters; {key[:50]!r} skipped")
+                    continue
+                try:
+                    value = _to_value(raw_value)
+                except Exception:
+                    self._warn(f"type:{key}", f"metric {key!r} is not a number ({type(raw_value).__name__}); skipped")
+                    continue
+                if not math.isfinite(value):
+                    self._warn(f"nan:{key}", f"metric {key!r} is NaN/inf; skipping such values for this key")
+                    continue
+                points.append((key, value))
+
             with self._lock:
                 if self._closing:
                     self._warn("log_closed", "log() after finish()/error() is ignored")
                     return
-                if step is None:
-                    s = self._next_step
-                else:
-                    try:
-                        s = _to_step(step)
-                    except (TypeError, ValueError) as err:
-                        self._warn(f"step:{step!r}", f"invalid step {step!r} ({err}); these metrics were skipped")
-                        return
+                s = self._next_step if explicit_step is None else explicit_step
                 self._next_step = max(self._next_step, s + 1)
-
-                for raw_key, raw_value in metrics.items():
-                    key = str(raw_key).strip()
-                    if not key or len(key) > MAX_KEY_LEN:
-                        self._warn(f"key:{key[:50]}", f"metric key must be 1-{MAX_KEY_LEN} characters; {key[:50]!r} skipped")
-                        continue
-                    try:
-                        value = _to_value(raw_value)
-                    except Exception:
-                        self._warn(f"type:{key}", f"metric {key!r} is not a number ({type(raw_value).__name__}); skipped")
-                        continue
-                    if not math.isfinite(value):
-                        self._warn(f"nan:{key}", f"metric {key!r} is NaN/inf; skipping such values for this key")
-                        continue
+                for key, value in points:
                     self._buffer.append((s, key, value))
-
                 while len(self._buffer) > self.max_buffer:
                     self._buffer.popleft()
                     self._dropped += 1
