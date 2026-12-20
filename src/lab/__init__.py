@@ -3,6 +3,7 @@
     import lab
     run = lab.init(project="MDocAgent", name="papertab-t4-run1", config={"lr": 1e-4})
     run.log({"loss": 0.42, "acc": 0.81}, step=epoch)
+    run.summary(test_acc=91.2)
     run.finish()
 
 The SDK never crashes or slows down training: network problems only produce warnings.
@@ -12,14 +13,18 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 from lab.config import ConfigError, resolve  # noqa: E402
-from lab.environment import detect_gpu, detect_platform  # noqa: E402
+from lab import seeding  # noqa: E402
+from lab.environment import collect_env, detect_gpu, detect_platform  # noqa: E402
 from lab.run import Run  # noqa: E402
+from lab.seeding import seed_everything  # noqa: E402
 from lab.transport import Transport  # noqa: E402
 
-__all__ = ["init", "Run", "ConfigError", "__version__"]
+__all__ = ["init", "seed_everything", "Run", "ConfigError", "__version__"]
+
+MAX_RECORDED_SEED = 2**53 - 1  # JSON numbers are exact up to here
 
 _PLATFORMS = ("colab", "kaggle", "local")
 
@@ -50,6 +55,10 @@ def init(
     api_key: Optional[str] = None,
     capture_exceptions: bool = True,
     notify: bool = True,
+    group: Optional[str] = None,
+    seed: Optional[int] = None,
+    capture_env: bool = True,
+    system_metrics: bool = True,
 ) -> Run:
     """Start a tracked run and return it.
 
@@ -62,6 +71,17 @@ def init(
 
     notify=False: no alert emails for this run (FINISHED, ERROR, DEAD, REVIVED).
     The run is tracked as usual and the dashboard lists its alerts as muted.
+
+    group="lr-sweep": put runs of one sweep or ablation together (filter and
+    compare them in the dashboard).
+
+    seed=42: record the seed your code uses. The SDK never sets a seed itself;
+    use lab.seed_everything(42) for that (it records the seed too, so seed= is
+    then not needed).
+
+    capture_env=False: do not record Python/package versions, GPU driver and git
+    commit. system_metrics=False: no sys/ GPU, CPU and RAM metrics (sampled every
+    60 s with the heartbeat).
     """
     cfg = resolve(api_url, api_key)
     project = _text("project", project, 200)  # type: ignore[assignment]
@@ -70,8 +90,14 @@ def init(
         raise ValueError("lab.init(): config must be a dict")
     if platform is not None and platform not in _PLATFORMS:
         raise ValueError(f"lab.init(): platform must be one of {_PLATFORMS}")
-    if not isinstance(notify, bool):
-        raise ValueError("lab.init(): notify must be True or False")
+    for flag_name, flag in (("notify", notify), ("capture_env", capture_env), ("system_metrics", system_metrics)):
+        if not isinstance(flag, bool):
+            raise ValueError(f"lab.init(): {flag_name} must be True or False")
+    if seed is not None:
+        if isinstance(seed, bool) or not isinstance(seed, int) or abs(seed) > MAX_RECORDED_SEED:
+            raise ValueError(f"lab.init(): seed must be an int between -{MAX_RECORDED_SEED} and {MAX_RECORDED_SEED}")
+    elif seeding._last_seed is not None:
+        seed = seeding._last_seed  # set with lab.seed_everything() before init()
 
     payload: Dict[str, Any] = {
         "project": project,
@@ -87,8 +113,18 @@ def init(
         ("paper_title", paper_title, 500),
         ("paper_url", paper_url, 2000),
         ("project_description", project_description, 5000),
+        ("group", group, 200),
     ]:
         if value is not None:
             payload[key] = _text(key, value, limit, required=False)
+    if seed is not None:
+        payload["seed"] = seed
+    if capture_env:
+        payload["env"] = collect_env(detected_gpu, __version__)
 
-    return Run(Transport(cfg.api_url, cfg.api_key), payload, capture_exceptions=capture_exceptions)
+    return Run(
+        Transport(cfg.api_url, cfg.api_key),
+        payload,
+        capture_exceptions=capture_exceptions,
+        system_metrics=system_metrics,
+    )

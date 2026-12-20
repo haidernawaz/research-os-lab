@@ -11,6 +11,7 @@ run = lab.init(project="MDocAgent", name="papertab-t4-run1",
 for epoch in range(epochs):
     ...
     run.log({"loss": 0.42, "acc": 0.81}, step=epoch)
+run.summary(test_acc=91.2)      # final numbers, e.g. to compare with the paper
 run.finish()
 ```
 
@@ -20,6 +21,8 @@ is slow, down or rejects a request, you get a warning and training goes on.
 
 - Python 3.9+, one dependency (`requests`)
 - Platform (`colab` / `kaggle` / `local`) and GPU name detected automatically
+- The run environment (Python and package versions, GPU driver, git commit) recorded at start
+- GPU, CPU and RAM use logged as `sys/...` metrics every 60 s (no extra dependency)
 - Metrics are batched (every 10 s or 500 metrics). A heartbeat goes out every 60 s on its own thread.
 - Retries with exponential backoff on network errors and 5xx. No retry on 4xx.
 - Survives a server outage: an offline run keeps buffering and reconnects with the same run id.
@@ -34,7 +37,7 @@ pip install "git+https://github.com/haidernawaz/research-os-lab.git"
 ```
 
 In a notebook cell, put `!` in front of the command. To pin a version, add a tag or commit:
-`git+https://github.com/haidernawaz/research-os-lab.git@v0.2.0`.
+`git+https://github.com/haidernawaz/research-os-lab.git@v0.3.0`.
 
 ## Configure: `LAB_API_URL` and `LAB_API_KEY`
 
@@ -90,6 +93,8 @@ run = lab.init(
     paper_title="...", paper_url="https://arxiv.org/abs/...",   # optional, stored on the project
     # platform="kaggle", gpu="A100", # override detection if you like
     # notify=False,                  # no alert emails for this run (see below)
+    # group="lr-sweep",              # runs of one sweep / ablation (see below)
+    # seed=42,                       # record the seed your code uses (the SDK never sets it)
 )
 
 run.log({"train/loss": loss.item(), "lr": scheduler.get_last_lr()[0]}, step=global_step)
@@ -126,6 +131,69 @@ While a run is active:
 - In **scripts**, the same happens through `sys.excepthook`.
 - **Stopping a cell** (KeyboardInterrupt) marks the run as error with the traceback
   `"Interrupted by user"`.
+
+### `run.summary()`: final numbers
+
+```python
+run.summary({"test/f1": 0.92})       # a dict (keys may contain "/")
+run.summary(test_acc=91.2, bleu=30)  # or keyword arguments
+```
+
+Calls merge: a key given again is overwritten. Values must be numbers (numpy scalars and
+1-element tensors are fine). `summary()` returns all values set so far, never raises, and sends
+in the background like `log()`. Call it **before** `finish()` (also inside a `with` block). In the
+dashboard, *Paper vs mine* can use a summary value as well as a metric's last, max or min value.
+
+### `group=`: sweeps and ablations
+
+```python
+for lr in (1e-4, 3e-4, 1e-3):
+    with lab.init(project="ViT", name=f"lr-{lr}", group="lr-sweep", config={"lr": lr}) as run:
+        train(run, lr)
+```
+
+The dashboard filters a project's runs by group, and *Compare* shows the mean, std and n of a
+group's runs.
+
+### Seeds: recorded, set only when you ask
+
+**`lab.init()` never sets a seed.** Paper code usually sets its own seeds, often in a specific
+order or per worker, and changing them would change your results. The SDK must not interfere
+with training, so by default it only records the seed you tell it about:
+
+```python
+SEED = 42
+set_seed(SEED)                          # the paper's own code
+run = lab.init(..., seed=SEED)          # recorded on the run, nothing is set
+```
+
+If your code has no seeding of its own, `lab.seed_everything()` sets them for you. It runs only
+when you call it:
+
+```python
+lab.seed_everything(42)                       # random, numpy, torch (all GPUs), PYTHONHASHSEED
+lab.seed_everything(42, deterministic=True)   # also deterministic torch kernels (slower)
+run = lab.init(...)                           # the seed is recorded, no seed= needed
+```
+
+Called after `init()`, it records the seed on the open run instead. A seed must be an int from
+0 to 2³² − 1, otherwise it raises `ValueError` before anything is set. `PYTHONHASHSEED` only
+affects processes started afterwards, such as DataLoader workers.
+
+### Environment and system metrics
+
+At start the run records: Python version, OS, CPU count, RAM, GPU and NVIDIA driver, torch's CUDA
+version (only if torch is already imported; the SDK never imports torch or touches CUDA), the
+installed versions of common ML packages (read from package metadata, nothing is imported), and
+the git commit, branch and whether there are uncommitted changes. No hostname, no git remote URL.
+`capture_env=False` turns it off.
+
+Every 60 s, with the heartbeat, the SDK logs `sys/gpu0/util_pct`, `sys/gpu0/mem_used_mb`,
+`sys/gpu0/mem_pct`, `sys/gpu0/temp_c`, `sys/gpu0/power_w` (one set per GPU), `sys/cpu_pct`,
+`sys/ram_used_mb`, `sys/ram_pct` and `sys/proc_rss_mb`. Their step is the number of seconds since
+`init()`; they do not move the step counter of `log()`. They come from `nvidia-smi` and `/proc`,
+so there is no extra dependency. Whatever is not available is left out, and `nvidia-smi` is
+switched off after three failures in a row. `system_metrics=False` turns it off.
 
 ### `notify=False`: no alert emails for this run
 
@@ -175,8 +243,10 @@ logging.getLogger("lab").setLevel(logging.INFO)
 
 ## Server
 
-The server side is a small Next.js API (`/api/runs/start`, `/log`, `/heartbeat`, `/finish`,
-`/error`, all protected by an `X-API-Key` header). The SDK sends a UUID `id` with `start`, so the
+The server side is a small Next.js API (`/api/runs/start`, `/log`, `/heartbeat`, `/update`,
+`/finish`, `/error`, all protected by an `X-API-Key` header). `group`, `seed`, `env` and summaries
+need a server from December 2026 or later. An older server ignores the new start fields, and
+`summary()` then only produces a warning. The SDK sends a UUID `id` with `start`, so the
 call is idempotent. No URL or key is built into this package.
 
 ## Development

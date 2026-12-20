@@ -1,8 +1,8 @@
 """A tracked run. The one rule: nothing here may crash or slow down training.
 
 log() only appends to an in-memory buffer. Two daemon threads do the network:
-one flushes metrics (every flush_interval seconds or when flush_size are
-waiting), one sends heartbeats. If the server is unreachable at start, the run
+one flushes metrics and summary values (every flush_interval seconds or when
+flush_size are waiting), one sends heartbeats and samples sys/ metrics. If the server is unreachable at start, the run
 is "offline": metrics keep buffering and the flush thread retries start with the
 same client-side run id until it works.
 """
@@ -18,9 +18,10 @@ import threading
 import time
 import uuid
 import weakref
-from typing import Any, Deque, Dict, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Deque, Dict, Mapping, Optional, Set, Tuple
 
 from lab import hooks
+from lab.environment import SystemSampler
 from lab.transport import Result, Transport
 
 logger = logging.getLogger("lab")
@@ -34,6 +35,7 @@ FINISH_TIMEOUT_S = 30.0
 MAX_BUFFER = 100_000
 MAX_KEY_LEN = 200
 MAX_TRACEBACK_CHARS = 100_000
+MAX_SUMMARY_KEYS = 200  # per request (server limit); more are sent in several requests
 
 Metric = Tuple[int, str, float]
 
@@ -49,6 +51,15 @@ def _flush_all_at_exit() -> None:
 
 
 atexit.register(_flush_all_at_exit)
+
+
+def record_seed_on_active_runs(seed: int) -> None:
+    """lab.seed_everything() after init(): record the seed on the open runs."""
+    for run in list(_active):
+        try:
+            run._record_seed(seed)
+        except Exception:
+            pass
 
 
 def _to_value(value: Any) -> float:
@@ -97,6 +108,8 @@ class Run:
         start_timeout: float = START_TIMEOUT_S,
         finish_timeout: float = FINISH_TIMEOUT_S,
         max_buffer: int = MAX_BUFFER,
+        system_metrics: bool = True,
+        sampler_factory: Callable[[], Any] = SystemSampler,
     ) -> None:
         self.id: str = run_id or str(uuid.uuid4())
         self.project: str = start_payload.get("project", "")
@@ -124,6 +137,16 @@ class Run:
         self._warned: Set[str] = set()
         self._dropped = 0
         self.metrics_sent = 0
+        self._t0 = time.monotonic()
+        self._summary: Dict[str, float] = {}  # everything set with summary()
+        self._pending_summary: Dict[str, float] = {}  # not yet on the server
+        self._pending_seed: Optional[int] = None
+        self._sampler: Optional[Any] = None
+        if system_metrics:
+            try:
+                self._sampler = sampler_factory()
+            except Exception:
+                self._sampler = None
 
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -206,6 +229,50 @@ class Run:
         except Exception as err:  # never break the training loop
             self._warn("log_internal", f"internal error in log(): {err!r}")
 
+    def summary(self, values: Optional[Mapping[str, Any]] = None, **kwargs: Any) -> Dict[str, float]:
+        """Set final numbers for the run, e.g. run.summary({"test/f1": 0.92}) or run.summary(test_acc=91.2).
+
+        Calls merge: a key given again is overwritten. Values must be numbers.
+        Returns all summary values set so far. Sent in the background (and at
+        finish()); never raises, never touches the network here.
+        """
+        try:
+            merged: Dict[str, Any] = {}
+            if values is not None:
+                if not isinstance(values, Mapping):
+                    self._warn("summary_type", f"summary() expects a dict, got {type(values).__name__}; ignored")
+                else:
+                    merged.update(values)
+            merged.update(kwargs)
+            clean: Dict[str, float] = {}
+            for raw_key, raw_value in merged.items():
+                key = str(raw_key).strip()
+                if not key or len(key) > MAX_KEY_LEN:
+                    self._warn(f"skey:{key[:50]}", f"summary key must be 1-{MAX_KEY_LEN} characters; {key[:50]!r} skipped")
+                    continue
+                try:
+                    value = _to_value(raw_value)
+                except Exception:
+                    self._warn(f"stype:{key}", f"summary {key!r} is not a number ({type(raw_value).__name__}); skipped")
+                    continue
+                if not math.isfinite(value):
+                    self._warn(f"snan:{key}", f"summary {key!r} is NaN/inf; skipped")
+                    continue
+                clean[key] = value
+            with self._lock:
+                if self._closing:
+                    self._warn("summary_closed", "summary() after finish()/error() is ignored; call it before finish()")
+                    return dict(self._summary)
+                self._summary.update(clean)
+                self._pending_summary.update(clean)
+                out = dict(self._summary)
+            if clean:
+                self._wake.set()
+            return out
+        except Exception as err:
+            self._warn("summary_internal", f"internal error in summary(): {err!r}")
+            return {}
+
     def finish(self) -> None:
         """Flush and mark the run finished. A second call does nothing."""
         self._complete("finished", None)
@@ -258,6 +325,63 @@ class Run:
                 self._warn("start_rejected", f"server rejected the run ({_explain(res)}); tracking is off for this run")
             # "failed": stay offline; the flush thread retries later
 
+    def _record_seed(self, seed: int) -> None:
+        with self._lock:
+            if self._closing:
+                return
+            self._payload["seed"] = seed  # an offline run still sends it with start
+            self._pending_seed = seed
+        self._wake.set()
+
+    def _log_system(self, metrics: Mapping[str, float]) -> None:
+        """sys/ metrics, step = whole seconds since init(). Does not move log()'s step counter."""
+        if not metrics:
+            return
+        step = int(time.monotonic() - self._t0)
+        with self._lock:
+            if self._closing:
+                return
+            for key, value in metrics.items():
+                if math.isfinite(value):
+                    self._buffer.append((step, key, float(value)))
+            while len(self._buffer) > self.max_buffer:
+                self._buffer.popleft()
+                self._dropped += 1
+
+    def _send_meta(self, deadline: Optional[float] = None) -> bool:
+        """Send pending summary values and seed. Returns False if delivery is failing (kept for later)."""
+        while not self._disabled:
+            with self._lock:
+                seed = self._pending_seed
+                keys = list(self._pending_summary)[:MAX_SUMMARY_KEYS]
+                part = {k: self._pending_summary[k] for k in keys}
+                if seed is None and not part:
+                    return True
+                self._pending_seed = None
+                for k in keys:
+                    del self._pending_summary[k]
+            body: Dict[str, Any] = {}
+            if part:
+                body["summary"] = part
+            if seed is not None:
+                body["seed"] = seed
+            res = self._transport.post(f"/api/runs/{self.id}/update", body, deadline=deadline)
+            if res.ok:
+                continue
+            if res.outcome == "client_error":
+                if res.status == 401:
+                    self._disabled = True
+                self._warn(f"update_{res.status}", f"server rejected the summary/seed ({_explain(res)}); dropped")
+                continue
+            with self._lock:  # put back, unless a newer value was set meanwhile
+                for k, v in part.items():
+                    self._pending_summary.setdefault(k, v)
+                if seed is not None and self._pending_seed is None:
+                    self._pending_seed = seed
+            self._warn("update_failed", f"could not send the summary/seed ({res.error}); retrying")
+            return False
+        return True
+
     def _take_batch(self) -> list:
         with self._lock:
             n = min(self.flush_size, len(self._buffer))
@@ -305,12 +429,22 @@ class Run:
                         self._try_start()
                 if self._started:
                     self._send_pending(stop=self._stop)
+                    if not self._stop.is_set():
+                        self._send_meta()
             except Exception as err:
                 self._warn("flush_internal", f"internal error in flush thread: {err!r}")
 
     def _heartbeat_loop(self) -> None:
         while not self._stop.wait(self.heartbeat_interval):
-            if not self._started or self._disabled:
+            if self._disabled:
+                return
+            if self._sampler is not None:
+                try:
+                    self._log_system(self._sampler.sample())
+                except Exception as err:
+                    self._warn("sys_internal", f"system metrics turned off: {err!r}")
+                    self._sampler = None
+            if not self._started:
                 continue
             try:
                 res = self._transport.post(
@@ -344,6 +478,8 @@ class Run:
                 return
 
             delivered = self._send_pending(deadline=deadline)
+            if not self._send_meta(deadline=deadline):
+                self._warn("summary_undelivered", "summary/seed could not be delivered")
             if kind == "finished":
                 res = self._transport.post(f"/api/runs/{self.id}/finish", deadline=deadline)
             else:

@@ -22,6 +22,7 @@ KEY = "test-key-123"
 def fast_backoff(monkeypatch):
     monkeypatch.setattr(lab, "Transport", functools.partial(Transport, sleep=lambda s: None))
     monkeypatch.setattr(lab, "detect_gpu", lambda: None)
+    monkeypatch.setattr(lab.seeding, "_last_seed", None)
 
 
 def body(call):
@@ -54,6 +55,8 @@ def test_full_flow():
 
     start = body(responses.calls[0])
     assert uuid.UUID(start["id"]) and start["id"] == run.id
+    env = start.pop("env")
+    assert env["lab"] == lab.__version__ and env["python"] and env["gpu"] == "Tesla T4 x2"
     assert start == {
         "id": run.id,
         "project": "MDocAgent",
@@ -125,6 +128,13 @@ def test_env_vars_are_used(monkeypatch):
         ({"project": "p", "name": "r", "config": [1]}, "config must be a dict"),
         ({"project": "p", "name": "r", "notify": "no"}, "notify must be True or False"),
         ({"project": "p", "name": "r", "notify": 0}, "notify must be True or False"),
+        ({"project": "p", "name": "r", "group": ""}, "group must be a non-empty string"),
+        ({"project": "p", "name": "r", "group": "g" * 201}, "at most 200"),
+        ({"project": "p", "name": "r", "seed": "42"}, "seed must be an int"),
+        ({"project": "p", "name": "r", "seed": True}, "seed must be an int"),
+        ({"project": "p", "name": "r", "seed": 2**60}, "seed must be an int"),
+        ({"project": "p", "name": "r", "capture_env": "yes"}, "capture_env must be True or False"),
+        ({"project": "p", "name": "r", "system_metrics": 1}, "system_metrics must be True or False"),
     ],
 )
 def test_bad_arguments_raise_value_error(kwargs, match):
@@ -163,5 +173,45 @@ def test_notify_false_is_sent_with_start():
     assert run.status == "finished"
 
 
+@responses.activate
+def test_group_seed_and_summary_reach_the_server():
+    responses.post(f"{URL}/api/runs/start", json={"status": "running"}, status=201)
+    responses.post(re.compile(rf"{URL}/api/runs/[^/]+/update"), json={})
+    responses.post(re.compile(rf"{URL}/api/runs/[^/]+/finish"), json={})
+    run = lab.init("p", "lr-3e-4", api_url=URL, api_key=KEY, platform="local", group=" lr-sweep ", seed=1234,
+                   capture_exceptions=False, system_metrics=False)
+    assert run.summary({"test/f1": 0.92}) == {"test/f1": 0.92}
+    assert run.summary(test_acc=91.2, **{"test/f1": 0.93}) == {"test/f1": 0.93, "test_acc": 91.2}
+    run.finish()
+    start = body(responses.calls[0])
+    assert start["group"] == "lr-sweep" and start["seed"] == 1234
+    updates = [body(c) for c in responses.calls if c.request.url.endswith("/update")]
+    merged = {}
+    for u in updates:
+        merged.update(u["summary"])
+    assert merged == {"test/f1": 0.93, "test_acc": 91.2}
+    assert paths()[-1].endswith("/finish")  # the summary is sent before finish
+
+
+@responses.activate
+def test_seed_everything_before_init_is_recorded():
+    responses.post(f"{URL}/api/runs/start", json={"status": "running"}, status=201)
+    responses.post(re.compile(rf"{URL}/api/runs/[^/]+/finish"), json={})
+    lab.seed_everything(7)
+    run = lab.init("p", "r", api_url=URL, api_key=KEY, platform="local", capture_exceptions=False, system_metrics=False)
+    run.finish()
+    assert body(responses.calls[0])["seed"] == 7
+
+
+@responses.activate
+def test_no_seed_is_sent_unless_given_and_capture_env_false_sends_no_env():
+    responses.post(f"{URL}/api/runs/start", json={"status": "running"}, status=201)
+    responses.post(re.compile(rf"{URL}/api/runs/[^/]+/finish"), json={})
+    run = lab.init("p", "r", api_url=URL, api_key=KEY, platform="local", capture_env=False, capture_exceptions=False)
+    run.finish()
+    start = body(responses.calls[0])
+    assert "seed" not in start and "env" not in start and "group" not in start
+
+
 def test_version():
-    assert lab.__version__ == "0.2.0"
+    assert lab.__version__ == "0.3.0"

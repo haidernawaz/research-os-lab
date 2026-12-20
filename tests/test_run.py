@@ -385,3 +385,129 @@ def test_capture_exceptions_registers_with_hooks_until_finished(server):
     run.finish()
     assert run not in hooks._runs
     assert hooks.mode() is None
+
+
+# ------------------------------------------------------------------ summary (0.3.0)
+
+
+def updates(server):
+    return [c[2] for c in server.of("update")]
+
+
+def test_summary_merges_and_is_sent_in_the_background(server):
+    run = make_run(server, system_metrics=False)
+    run.summary({"test/f1": 0.9})
+    assert wait_until(lambda: updates(server) == [{"summary": {"test/f1": 0.9}}])
+    assert run.summary(test_acc=91.2, **{"test/f1": 0.92}) == {"test/f1": 0.92, "test_acc": 91.2}
+    assert wait_until(lambda: len(updates(server)) == 2)
+    assert updates(server)[1] == {"summary": {"test/f1": 0.92, "test_acc": 91.2}}
+    run.finish()
+
+
+def test_summary_accepts_numpy_like_values_and_skips_bad_ones(server, caplog):
+    class Scalar:
+        def item(self):
+            return 0.5
+
+    run = make_run(server, system_metrics=False, flush_interval=60)
+    out = run.summary({"ok": Scalar(), "text": "high", "nan": float("nan"), "": 1, "n": 3})
+    assert out == {"ok": 0.5, "n": 3.0}
+    assert lab_warnings(caplog, "'text' is not a number") and lab_warnings(caplog, "NaN")
+    run.summary("not a dict")
+    assert lab_warnings(caplog, "summary() expects a dict")
+    run.finish()
+    assert updates(server) == [{"summary": {"ok": 0.5, "n": 3.0}}]
+
+
+def test_summary_is_flushed_by_finish_before_the_finish_call(server):
+    run = make_run(server, system_metrics=False, flush_interval=60)
+    run.summary(acc=1.0)
+    run.finish()
+    assert server.kinds()[-2:] == ["update", "finish"]
+
+
+def test_summary_kept_and_retried_when_the_server_is_down(server):
+    server.down_for["update"] = 2
+    run = make_run(server, system_metrics=False)
+    run.summary(acc=1.0)
+    assert wait_until(lambda: any(c[0] == "update" for c in server.accepted))
+    accepted = [c[2] for c in server.accepted if c[0] == "update"]
+    assert accepted == [{"summary": {"acc": 1.0}}]
+    run.finish()
+
+
+def test_summary_after_finish_is_ignored_with_a_warning(server, caplog):
+    run = make_run(server, system_metrics=False)
+    run.summary(acc=1.0)
+    run.finish()
+    assert run.summary(acc=2.0) == {"acc": 1.0}
+    assert lab_warnings(caplog, "summary() after finish()")
+
+
+def test_summary_rejected_by_the_server_is_dropped_not_retried(server, caplog):
+    server.behaviour["update"] = 400
+    run = make_run(server, system_metrics=False)
+    run.summary(acc=1.0)
+    assert wait_until(lambda: lab_warnings(caplog, "rejected the summary"))
+    run.finish()
+    assert len(server.of("update")) == 1
+
+
+def test_large_summary_is_sent_in_parts(server):
+    run = make_run(server, system_metrics=False, flush_interval=60)
+    run.summary({f"k{i}": i for i in range(450)})
+    run.finish()
+    sizes = [len(u["summary"]) for u in updates(server)]
+    assert sizes == [200, 200, 50]
+
+
+# ------------------------------------------------------------------ sys metrics (0.3.0)
+
+
+class FakeSampler:
+    def __init__(self, values=None, fail=False):
+        self.values = values or {"sys/gpu0/util_pct": 97.0, "sys/ram_pct": 40.5}
+        self.fail = fail
+        self.calls = 0
+
+    def sample(self):
+        self.calls += 1
+        if self.fail:
+            raise RuntimeError("boom")
+        return dict(self.values)
+
+
+def test_system_metrics_are_sampled_with_the_heartbeat_and_do_not_move_the_step(server):
+    sampler = FakeSampler()
+    run = make_run(server, heartbeat_interval=0.05, sampler_factory=lambda: sampler)
+    assert wait_until(lambda: sampler.calls >= 2 and len(server.of("heartbeat")) >= 2)
+    run.log({"loss": 1.0})
+    run.finish()
+    delivered = server.delivered()
+    assert (0, "loss", 1.0) in delivered  # log()'s own step counter still starts at 0
+    sys_keys = {k for _, k, _ in delivered if k.startswith("sys/")}
+    assert sys_keys == {"sys/gpu0/util_pct", "sys/ram_pct"}
+
+
+def test_a_failing_sampler_is_switched_off_once(server, caplog):
+    sampler = FakeSampler(fail=True)
+    run = make_run(server, heartbeat_interval=0.05, sampler_factory=lambda: sampler)
+    assert wait_until(lambda: len(server.of("heartbeat")) >= 3)
+    run.finish()
+    assert sampler.calls == 1
+    assert len(lab_warnings(caplog, "system metrics turned off")) == 1
+
+
+def test_system_metrics_false_never_creates_a_sampler(server):
+    def factory():
+        raise AssertionError("must not be called")
+
+    run = make_run(server, system_metrics=False, sampler_factory=factory)
+    run.finish()
+
+
+def test_seed_recorded_after_start_is_sent_as_an_update(server):
+    run = make_run(server, system_metrics=False)
+    run._record_seed(5)
+    assert wait_until(lambda: {"seed": 5} in updates(server))
+    run.finish()

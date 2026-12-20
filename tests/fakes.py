@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from lab.transport import Result
 
-KINDS = ("start", "log", "heartbeat", "finish", "error")
+KINDS = ("start", "log", "heartbeat", "finish", "error", "update")
 
 
 def kind_of(path: str) -> str:
