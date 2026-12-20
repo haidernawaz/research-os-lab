@@ -133,3 +133,51 @@ def test_ipython_previous_handler_restored(shell):
     assert (shell.custom_exceptions, shell.CustomTB) == original
     shell.run_cell("raise ValueError('after')")
     assert run.errors == []
+
+
+# ------------------------------------------- the real Run.error() unregisters
+
+
+class UnregisteringRun(DummyRun):
+    """Like lab.Run: error() finishes the run, which unregisters it from the hooks."""
+
+    def error(self, text):
+        super().error(text)
+        hooks.unregister(self)
+
+
+def test_script_previous_hook_still_runs_when_error_unregisters_the_run(no_ipython, monkeypatch):
+    seen = []
+    monkeypatch.setattr(sys, "excepthook", lambda *a: seen.append(a[0]))
+    previous = sys.excepthook
+    run = UnregisteringRun()
+    hooks.register(run)
+    installed = sys.excepthook
+
+    installed(*exc_info(ValueError("bad lr")))
+    assert "ValueError: bad lr" in run.errors[0]
+    assert seen == [ValueError], "the previous excepthook (Rich, a debugger...) must still be called"
+    assert sys.excepthook is previous and hooks.mode() is None
+
+
+def test_ipython_previous_custom_handler_still_runs_when_error_unregisters_the_run(shell, capsys):
+    calls = []
+
+    def theirs(sh, etype, value, tb, tb_offset=None):
+        calls.append((etype, tb_offset))
+        return ["their traceback"]
+
+    shell.set_custom_exc((ValueError,), theirs)
+    original = (shell.custom_exceptions, shell.CustomTB)
+    run = UnregisteringRun()
+    hooks.register(run)
+
+    shell.run_cell("raise ValueError('boom')")
+    assert "ValueError: boom" in run.errors[0]
+    assert [c[0] for c in calls] == [ValueError], "the notebook's own handler must still be called"
+    # Review claim "CustomTB is called with the wrong signature": not reproduced. IPython stores
+    # CustomTB as a bound method (types.MethodType), so (etype, value, tb, tb_offset) is right;
+    # a wrong call would make IPython print "Custom TB Handler failed".
+    out = capsys.readouterr()
+    assert "Custom TB Handler failed" not in out.out + out.err
+    assert (shell.custom_exceptions, shell.CustomTB) == original

@@ -58,12 +58,14 @@ def _get_ipython() -> Any:
         return None
 
 
-def _ipython_handler(shell: Any, etype: Any, evalue: Any, tb: Any, tb_offset: Any = None) -> None:
+def _ipython_handler(shell: Any, etype: Any, evalue: Any, tb: Any, tb_offset: Any = None) -> Any:
+    # Read the previous handler BEFORE reporting: report() -> run.error() unregisters
+    # the run, and the last unregister resets _prev_ipython to None.
+    prev = _prev_ipython
     try:
         report(etype, evalue, tb)
     except Exception:
         pass
-    prev = _prev_ipython
     if prev is not None and prev[1] and issubclass(etype, prev[1]) and prev[2] is not None:
         prev[2](etype, evalue, tb, tb_offset)
     else:
@@ -71,10 +73,11 @@ def _ipython_handler(shell: Any, etype: Any, evalue: Any, tb: Any, tb_offset: An
 
 
 def _sys_hook(etype: Any, evalue: Any, tb: Any) -> None:
+    prev = _prev_sys_hook  # before report(): the last unregister clears it
     try:
         report(etype, evalue, tb)
     finally:
-        (_prev_sys_hook or sys.__excepthook__)(etype, evalue, tb)
+        (prev or sys.__excepthook__)(etype, evalue, tb)
 
 
 def _install() -> None:
