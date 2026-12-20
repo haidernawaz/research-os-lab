@@ -69,15 +69,16 @@ def test_full_flow():
 
 
 @responses.activate
-def test_start_retried_on_503_with_the_same_id():
+def test_start_after_a_503_reuses_the_same_id():
     responses.post(f"{URL}/api/runs/start", status=503)
     responses.post(f"{URL}/api/runs/start", json={"status": "running"}, status=201)
     responses.post(re.compile(rf"{URL}/api/runs/[^/]+/finish"), json={})
     run = lab.init("p", "r", api_url=URL, api_key=KEY, platform="local", capture_exceptions=False)
-    assert not run.offline
-    ids = {body(c)["id"] for c in responses.calls if c.request.url.endswith("/start")}
-    assert ids == {run.id}
-    run.finish()
+    assert run.offline  # init() tries once, then goes offline instead of waiting
+    run.finish()  # still offline at finish: one more start try, which now succeeds
+    starts = [body(c)["id"] for c in responses.calls if c.request.url.endswith("/start")]
+    assert starts == [run.id, run.id]
+    assert paths()[-1] == f"/api/runs/{run.id}/finish"
 
 
 @responses.activate

@@ -23,6 +23,7 @@ class FakeServer:
     def __init__(self, delay: float = 0.0) -> None:
         self.calls: List[Tuple[str, str, Any]] = []
         self.accepted: List[Tuple[str, str, Any]] = []  # calls that got a 2xx
+        self.attempts_used: List[Tuple[str, Optional[int]]] = []
         self.behaviour: Dict[str, Any] = {k: "ok" for k in KINDS}
         self.down_for: Dict[str, int] = {}
         self.start_status = "running"
@@ -31,10 +32,18 @@ class FakeServer:
         self._lock = threading.Lock()
 
     # Transport interface
-    def post(self, path: str, payload: Optional[dict] = None, *, deadline: Optional[float] = None) -> Result:
+    def post(
+        self,
+        path: str,
+        payload: Optional[dict] = None,
+        *,
+        deadline: Optional[float] = None,
+        attempts: Optional[int] = None,
+    ) -> Result:
         kind = kind_of(path)
         with self._lock:
             self.calls.append((kind, path, payload))
+            self.attempts_used.append((kind, attempts))
             n = self.down_for.get(kind, 0)
             if n > 0:
                 self.down_for[kind] = n - 1

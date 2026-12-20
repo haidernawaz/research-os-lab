@@ -75,13 +75,22 @@ class Transport:
         base = self.backoff_base * (2**attempt)
         return base + random.uniform(0, base * 0.25)
 
-    def post(self, path: str, payload: Optional[dict] = None, *, deadline: Optional[float] = None) -> Result:
-        """POST JSON to path. deadline is a time.monotonic() value after which we stop trying."""
+    def post(
+        self,
+        path: str,
+        payload: Optional[dict] = None,
+        *,
+        deadline: Optional[float] = None,
+        attempts: Optional[int] = None,
+    ) -> Result:
+        """POST JSON to path. deadline is a time.monotonic() value after which we stop
+        trying; attempts overrides the default number of tries for this call."""
+        tries = self.attempts if attempts is None else max(1, attempts)
         url = f"{self.base_url}{path}"
         headers = {"X-API-Key": self._api_key, "User-Agent": f"research-os-lab/{__version__}"}
         last = Result("failed", error="not attempted")
 
-        for attempt in range(self.attempts):
+        for attempt in range(tries):
             timeout = (CONNECT_TIMEOUT_S, READ_TIMEOUT_S)
             if deadline is not None:
                 remaining = deadline - time.monotonic()
@@ -103,7 +112,7 @@ class Transport:
             except Exception as err:  # never let anything escape into training code
                 last = Result("failed", error=f"unexpected {type(err).__name__}: {_short(err)}")
 
-            if attempt < self.attempts - 1:
+            if attempt < tries - 1:
                 wait = self._backoff(attempt)
                 if deadline is not None and time.monotonic() + wait >= deadline:
                     break

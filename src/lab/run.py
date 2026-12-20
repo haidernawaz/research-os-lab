@@ -29,7 +29,7 @@ FLUSH_INTERVAL_S = 10.0
 FLUSH_SIZE = 500
 HEARTBEAT_INTERVAL_S = 60.0
 START_RETRY_INTERVAL_S = 60.0
-START_TIMEOUT_S = 15.0
+START_TIMEOUT_S = 10.0
 FINISH_TIMEOUT_S = 30.0
 MAX_BUFFER = 100_000
 MAX_KEY_LEN = 200
@@ -128,7 +128,9 @@ class Run:
         self._wake = threading.Event()
         self._stop = threading.Event()
 
-        self._try_start(deadline=time.monotonic() + start_timeout)
+        # One quick try only: if the server is down, init() must not hold up
+        # training. The flush thread keeps retrying in the background.
+        self._try_start(deadline=time.monotonic() + start_timeout, attempts=1)
         if not self._started and not self._disabled:
             self._warn(
                 "offline",
@@ -234,12 +236,14 @@ class Run:
         self._warned.add(key)
         logger.warning("lab: %s", message)
 
-    def _try_start(self, deadline: Optional[float] = None) -> None:
+    def _try_start(self, deadline: Optional[float] = None, attempts: Optional[int] = None) -> None:
         with self._start_lock:
             if self._started or self._disabled:
                 return
             self._last_start_attempt = time.monotonic()
-            res = self._transport.post("/api/runs/start", _jsonable(self._payload), deadline=deadline)
+            res = self._transport.post(
+                "/api/runs/start", _jsonable(self._payload), deadline=deadline, attempts=attempts
+            )
             if res.ok:
                 status = (res.data or {}).get("status") if isinstance(res.data, dict) else None
                 if status in ("finished", "error"):
@@ -333,7 +337,7 @@ class Run:
             if self._disabled:
                 return
             if not self._started:
-                self._try_start(deadline=deadline)
+                self._try_start(deadline=deadline, attempts=1)  # still offline: one last quick try
             if not self._started:
                 if not self._disabled:
                     self._warn("never_started", f"server never reachable; run {self.id} was not recorded")

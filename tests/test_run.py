@@ -61,6 +61,16 @@ def test_offline_start_retries_with_the_same_id_and_delivers_buffered_metrics(se
     run.finish()
 
 
+def test_init_tries_start_once_and_background_retries_use_full_attempts(server):
+    server.down_for["start"] = 2
+    run = make_run(server)
+    assert wait_until(lambda: not run.offline)
+    starts = [a for k, a in server.attempts_used if k == "start"]
+    assert starts[0] == 1  # init(): a single quick try
+    assert all(a is None for a in starts[1:])  # background: transport default (3 with backoff)
+    run.finish()
+
+
 def test_start_rejected_with_401_disables_the_run(server, caplog):
     server.behaviour["start"] = 401
     run = make_run(server)
@@ -340,10 +350,10 @@ def test_heartbeat_keeps_going_while_a_flush_hangs():
     slow = threading.Event()
     original = server.post
 
-    def post(path, payload=None, *, deadline=None):
+    def post(path, payload=None, *, deadline=None, attempts=None):
         if path.endswith("/log"):
             slow.wait(1.0)  # flush thread stuck in a long request
-        return original(path, payload, deadline=deadline)
+        return original(path, payload, deadline=deadline, attempts=attempts)
 
     server.post = post  # type: ignore[assignment]
     run.log({"loss": 1.0})

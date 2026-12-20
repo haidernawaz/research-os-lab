@@ -121,3 +121,10 @@ def test_each_thread_gets_its_own_session():
     assert seen[0] is not t._session()
     t.close()
     assert t._sessions == []
+
+
+@responses.activate
+def test_attempts_can_be_overridden_per_call(transport, sleeps):
+    responses.post(BASE + PATH, status=503)
+    assert transport.post(PATH, attempts=1).outcome == "failed"
+    assert len(responses.calls) == 1 and sleeps == []
