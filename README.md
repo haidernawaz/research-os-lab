@@ -38,7 +38,7 @@ pip install "git+https://github.com/haidernawaz/research-os-lab.git"
 ```
 
 In a notebook cell, put `!` in front of the command. To pin a version, add a tag or commit:
-`git+https://github.com/haidernawaz/research-os-lab.git@v0.3.1`.
+`git+https://github.com/haidernawaz/research-os-lab.git@v0.3.2`.
 
 ## Configure: `LAB_API_URL` and `LAB_API_KEY`
 
@@ -202,6 +202,11 @@ out-of-memory error shows how full the GPU was at the end. The first one is take
 thread, so `init()` does not wait for `nvidia-smi`. The last one adds at most a few seconds to
 `finish()`/`error()`, within their 30 s limit. If a sample is already in progress (a slow
 `nvidia-smi`), it waits at most 6 s for it and then goes on.
+
+0.3.2: retry jitter no longer touches Python's global `random` (a seeded run stays reproducible even after a
+network hiccup); `finish()`/`error()` wait up to 10 s for the batch being sent, so a script that exits right after
+`finish()` does not lose it; `log()` converts values (e.g. `tensor.item()`) outside its lock; a crash hook installed
+before `lab.init()` is still called after the error is reported.
 
 ### `notify=False`: no alert emails for this run
 

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 from lab.config import ConfigError, resolve  # noqa: E402
 from lab import seeding  # noqa: E402
