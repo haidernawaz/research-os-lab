@@ -214,4 +214,4 @@ def test_no_seed_is_sent_unless_given_and_capture_env_false_sends_no_env():
 
 
 def test_version():
-    assert lab.__version__ == "0.3.0"
+    assert lab.__version__ == "0.3.1"

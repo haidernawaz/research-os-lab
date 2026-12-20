@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "research-os-lab"
-version = "0.3.0"
+version = "0.3.1"
 description = "Send experiment metrics from Colab, Kaggle or local training scripts to a Research OS server, without ever slowing training down."
 readme = "README.md"
 requires-python = ">=3.9"

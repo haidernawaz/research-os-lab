@@ -35,6 +35,7 @@ FINISH_TIMEOUT_S = 30.0
 MAX_BUFFER = 100_000
 MAX_KEY_LEN = 200
 MAX_TRACEBACK_CHARS = 100_000
+FINAL_SAMPLE_WAIT_S = 6.0  # finish()/error(): wait at most this for a sample in progress (nvidia-smi timeout + 1)
 MAX_SUMMARY_KEYS = 200  # per request (server limit); more are sent in several requests
 
 Metric = Tuple[int, str, float]
@@ -142,6 +143,7 @@ class Run:
         self._pending_summary: Dict[str, float] = {}  # not yet on the server
         self._pending_seed: Optional[int] = None
         self._sampler: Optional[Any] = None
+        self._sample_lock = threading.Lock()  # one sys/ sample at a time (heartbeat thread vs finish/error)
         if system_metrics:
             try:
                 self._sampler = sampler_factory()
@@ -334,12 +336,16 @@ class Run:
         self._wake.set()
 
     def _log_system(self, metrics: Mapping[str, float]) -> None:
-        """sys/ metrics, step = whole seconds since init(). Does not move log()'s step counter."""
+        """sys/ metrics, step = whole seconds since init(). Does not move log()'s step counter.
+
+        Accepted while finish()/error() is still sending (its last sample, or a
+        heartbeat sample that was in progress); dropped once the run is closed.
+        """
         if not metrics:
             return
         step = int(time.monotonic() - self._t0)
         with self._lock:
-            if self._closing:
+            if self._status is not None:
                 return
             for key, value in metrics.items():
                 if math.isfinite(value):
@@ -434,16 +440,34 @@ class Run:
             except Exception as err:
                 self._warn("flush_internal", f"internal error in flush thread: {err!r}")
 
+    def _sample_system(self, final: bool = False) -> None:
+        """Take one sys/ sample into the buffer. Never raises.
+
+        The heartbeat thread waits its turn; finish()/error() waits at most a few
+        seconds for a sample in progress, then goes on without its own.
+        """
+        if self._sampler is None or self._disabled:
+            return
+        if not self._sample_lock.acquire(timeout=FINAL_SAMPLE_WAIT_S if final else -1):
+            return
+        try:
+            sampler = self._sampler
+            if sampler is not None:
+                self._log_system(sampler.sample())
+        except Exception as err:
+            self._warn("sys_internal", f"system metrics turned off: {err!r}")
+            self._sampler = None
+        finally:
+            self._sample_lock.release()
+
     def _heartbeat_loop(self) -> None:
+        # First sample right away (here, not in init(), so init() never waits for
+        # nvidia-smi): runs shorter than one interval still get a record.
+        self._sample_system()
         while not self._stop.wait(self.heartbeat_interval):
             if self._disabled:
                 return
-            if self._sampler is not None:
-                try:
-                    self._log_system(self._sampler.sample())
-                except Exception as err:
-                    self._warn("sys_internal", f"system metrics turned off: {err!r}")
-                    self._sampler = None
+            self._sample_system()
             if not self._started:
                 continue
             try:
@@ -465,6 +489,8 @@ class Run:
             deadline = time.monotonic() + self.finish_timeout
             self._stop.set()
             self._wake.set()
+            # Last sys/ sample: GPU memory just before the end (an OOM error shows how full it was).
+            self._sample_system(final=True)
             # Let an in-flight batch finish (or requeue itself) briefly; never wait long.
             self._flush_thread.join(timeout=max(0.0, min(2.0, deadline - time.monotonic())))
 

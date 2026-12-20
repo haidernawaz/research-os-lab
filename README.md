@@ -22,7 +22,8 @@ is slow, down or rejects a request, you get a warning and training goes on.
 - Python 3.9+, one dependency (`requests`)
 - Platform (`colab` / `kaggle` / `local`) and GPU name detected automatically
 - The run environment (Python and package versions, GPU driver, git commit) recorded at start
-- GPU, CPU and RAM use logged as `sys/...` metrics every 60 s (no extra dependency)
+- GPU, CPU and RAM use logged as `sys/...` metrics right after start, every 60 s, and once more at
+  finish/error (no extra dependency)
 - Metrics are batched (every 10 s or 500 metrics). A heartbeat goes out every 60 s on its own thread.
 - Retries with exponential backoff on network errors and 5xx. No retry on 4xx.
 - Survives a server outage: an offline run keeps buffering and reconnects with the same run id.
@@ -37,7 +38,7 @@ pip install "git+https://github.com/haidernawaz/research-os-lab.git"
 ```
 
 In a notebook cell, put `!` in front of the command. To pin a version, add a tag or commit:
-`git+https://github.com/haidernawaz/research-os-lab.git@v0.3.0`.
+`git+https://github.com/haidernawaz/research-os-lab.git@v0.3.1`.
 
 ## Configure: `LAB_API_URL` and `LAB_API_KEY`
 
@@ -194,6 +195,13 @@ Every 60 s, with the heartbeat, the SDK logs `sys/gpu0/util_pct`, `sys/gpu0/mem_
 `init()`; they do not move the step counter of `log()`. They come from `nvidia-smi` and `/proc`,
 so there is no extra dependency. Whatever is not available is left out, and `nvidia-smi` is
 switched off after three failures in a row. `system_metrics=False` turns it off.
+
+Two more samples (0.3.1): one right after `init()`, and one inside `finish()`/`error()` just before
+the run is marked. So a run shorter than a minute still has a record, and a run that dies of a CUDA
+out-of-memory error shows how full the GPU was at the end. The first one is taken on the background
+thread, so `init()` does not wait for `nvidia-smi`. The last one adds at most a few seconds to
+`finish()`/`error()`, within their 30 s limit. If a sample is already in progress (a slow
+`nvidia-smi`), it waits at most 6 s for it and then goes on.
 
 ### `notify=False`: no alert emails for this run
 

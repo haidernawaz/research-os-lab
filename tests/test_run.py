@@ -22,6 +22,9 @@ def make_run(server, **kw):
         finish_timeout=3,
         capture_exceptions=False,
     )
+    # The real SystemSampler only when a test asks: on Linux it reads /proc and
+    # would add sys/ metrics to exact delivery checks.
+    opts["system_metrics"] = "sampler_factory" in kw
     opts.update(kw)
     return Run(server, dict(PAYLOAD), **opts)
 
@@ -496,6 +499,88 @@ def test_a_failing_sampler_is_switched_off_once(server, caplog):
     run.finish()
     assert sampler.calls == 1
     assert len(lab_warnings(caplog, "system metrics turned off")) == 1
+
+
+# ------------------------------------------------------------------ first and last sys sample (0.3.1)
+
+
+def sys_points(server):
+    return [(s, k, v) for s, k, v in server.delivered() if k.startswith("sys/")]
+
+
+def test_first_sample_is_taken_right_away_not_after_one_interval(server):
+    sampler = FakeSampler()
+    t0 = time.monotonic()
+    run = make_run(server, heartbeat_interval=60, sampler_factory=lambda: sampler)
+    assert wait_until(lambda: sampler.calls >= 1, timeout=2)
+    assert time.monotonic() - t0 < 5
+    assert wait_until(lambda: len(sys_points(server)) == 2)  # delivered by the flush thread, before finish
+    assert {s for s, _, _ in sys_points(server)} == {0}
+    run.finish()
+
+
+def test_finish_takes_a_last_sample_before_marking_the_run(server):
+    sampler = FakeSampler()
+    run = make_run(server, heartbeat_interval=60, sampler_factory=lambda: sampler)
+    assert wait_until(lambda: sampler.calls == 1)
+    sampler.values = {"sys/gpu0/mem_used_mb": 15000.0}
+    run.finish()
+    assert sampler.calls == 2
+    assert any(k == "sys/gpu0/mem_used_mb" and v == 15000.0 for _, k, v in sys_points(server))
+    kinds = server.kinds()
+    assert kinds.index("finish") > max(i for i, k in enumerate(kinds) if k == "log")
+
+
+def test_error_takes_a_last_sample_so_an_oom_shows_how_full_the_gpu_was(server):
+    sampler = FakeSampler()
+    run = make_run(server, heartbeat_interval=60, sampler_factory=lambda: sampler)
+    assert wait_until(lambda: sampler.calls == 1)
+    sampler.values = {"sys/gpu0/mem_pct": 99.6}
+    run.error("torch.OutOfMemoryError: CUDA out of memory")
+    assert (max(s for s, _, _ in sys_points(server)), "sys/gpu0/mem_pct", 99.6) in sys_points(server)
+    assert server.kinds()[-1] == "error"
+
+
+def test_a_short_run_gets_both_samples_and_a_second_finish_takes_none(server):
+    sampler = FakeSampler()
+    run = make_run(server, heartbeat_interval=60, sampler_factory=lambda: sampler)
+    run.finish()
+    run.finish()
+    assert sampler.calls == 2
+    assert len(server.of("heartbeat")) == 0
+
+
+def test_finish_waits_only_briefly_for_a_sample_in_progress(server, monkeypatch):
+    import lab.run as run_module
+
+    monkeypatch.setattr(run_module, "FINAL_SAMPLE_WAIT_S", 0.2)
+    release = threading.Event()
+
+    class SlowSampler(FakeSampler):
+        def sample(self):
+            self.calls += 1
+            release.wait(5)  # a hung nvidia-smi
+            return dict(self.values)
+
+    sampler = SlowSampler()
+    run = make_run(server, heartbeat_interval=60, sampler_factory=lambda: sampler)
+    assert wait_until(lambda: sampler.calls == 1)
+    t0 = time.monotonic()
+    run.finish()
+    assert time.monotonic() - t0 < 2
+    assert run.status == "finished" and sampler.calls == 1  # no second sample while one is stuck
+    release.set()
+    time.sleep(0.1)
+    assert sys_points(server) == []  # the late sample after the run closed is dropped
+
+
+def test_no_sample_when_the_server_rejected_the_run(server):
+    server.behaviour["start"] = 401
+    sampler = FakeSampler()
+    run = make_run(server, heartbeat_interval=60, sampler_factory=lambda: sampler)
+    time.sleep(0.1)
+    run.error("x")
+    assert sampler.calls == 0
 
 
 def test_system_metrics_false_never_creates_a_sampler(server):
