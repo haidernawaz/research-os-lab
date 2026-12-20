@@ -9,7 +9,7 @@ import pytest
 
 from lab import hooks
 from lab.run import Run, _jsonable
-from tests.fakes import FakeServer, wait_until
+from tests.fakes import FakeServer, kind_of, wait_until
 
 PAYLOAD = {"project": "MDocAgent", "name": "papertab-t4-run1", "platform": "colab", "config": {"lr": 1e-4}}
 
@@ -596,3 +596,37 @@ def test_seed_recorded_after_start_is_sent_as_an_update(server):
     run._record_seed(5)
     assert wait_until(lambda: {"seed": 5} in updates(server))
     run.finish()
+
+
+# ------------------------------------------------ review 2026-12-21, finding 7
+
+
+class SlowLogServer(FakeServer):
+    """A /log request that takes `log_delay` seconds (slow network, Vercel cold start)."""
+
+    def __init__(self, log_delay):
+        super().__init__()
+        self.log_delay = log_delay
+
+    def post(self, path, payload=None, **kw):
+        if kind_of(path) == "log":
+            with self._lock:
+                self.calls.append(("log-started", path, payload))
+            time.sleep(self.log_delay)
+        return super().post(path, payload, **kw)
+
+
+def test_finish_waits_for_a_batch_that_is_in_flight(caplog):
+    """A script that ends right after finish() must not lose the batch the flush thread is sending."""
+    server = SlowLogServer(log_delay=2.5)  # longer than the old fixed 2 s wait
+    run = make_run(server, finish_timeout=20, flush_size=1)
+    run.log({"loss": 0.5})
+    deadline = time.monotonic() + 5
+    while not any(c[0] == "log-started" for c in server.calls) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert any(c[0] == "log-started" for c in server.calls), "flush thread never took the batch"
+
+    run.finish()
+    # What the server holds the moment finish() returns (daemon threads die with the process).
+    assert [m[1:] for m in server.delivered()] == [("loss", 0.5)]
+    assert server.of("finish")

@@ -36,6 +36,7 @@ MAX_BUFFER = 100_000
 MAX_KEY_LEN = 200
 MAX_TRACEBACK_CHARS = 100_000
 FINAL_SAMPLE_WAIT_S = 6.0  # finish()/error(): wait at most this for a sample in progress (nvidia-smi timeout + 1)
+FLUSH_JOIN_S = 10.0  # finish()/error(): wait at most this for the batch the flush thread is sending
 MAX_SUMMARY_KEYS = 200  # per request (server limit); more are sent in several requests
 
 Metric = Tuple[int, str, float]
@@ -491,8 +492,10 @@ class Run:
             self._wake.set()
             # Last sys/ sample: GPU memory just before the end (an OOM error shows how full it was).
             self._sample_system(final=True)
-            # Let an in-flight batch finish (or requeue itself) briefly; never wait long.
-            self._flush_thread.join(timeout=max(0.0, min(2.0, deadline - time.monotonic())))
+            # Let the batch the flush thread is sending finish (or requeue itself), so it is
+            # not lost when the script ends right after finish(). Bounded: at most
+            # FLUSH_JOIN_S, and never more than half of what is left of finish_timeout.
+            self._flush_thread.join(timeout=max(0.0, min(FLUSH_JOIN_S, (deadline - time.monotonic()) / 2)))
 
             if self._disabled:
                 return
