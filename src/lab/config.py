@@ -121,7 +121,7 @@ def resolve(
 
 
 def normalize_url(url: str) -> str:
-    """https://app.vercel.app/ and https://app.vercel.app/api both become https://app.vercel.app."""
+    """https://your-app.vercel.app/ and https://your-app.vercel.app/api both become https://your-app.vercel.app."""
     url = url.strip().rstrip("/")
     if url.endswith("/api"):
         url = url[: -len("/api")]
