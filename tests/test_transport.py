@@ -128,3 +128,17 @@ def test_attempts_can_be_overridden_per_call(transport, sleeps):
     responses.post(BASE + PATH, status=503)
     assert transport.post(PATH, attempts=1).outcome == "failed"
     assert len(responses.calls) == 1 and sleeps == []
+
+
+@responses.activate
+def test_retry_backoff_does_not_touch_global_random(transport):
+    """Retry jitter must not advance the user's seeded global `random` state."""
+    import random
+
+    responses.post(BASE + PATH, status=503)
+    random.seed(42)
+    expected = [random.random() for _ in range(3)]
+    random.seed(42)
+    res = transport.post(PATH)  # 3 attempts -> 2 backoffs
+    assert res.outcome == "failed"
+    assert [random.random() for _ in range(3)] == expected

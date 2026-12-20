@@ -51,6 +51,8 @@ class Transport:
         self.attempts = max(1, attempts)
         self.backoff_base = backoff_base
         self._sleep = sleep
+        # Own RNG: jitter must never advance the user's seeded global `random`.
+        self._rng = random.Random()
         # requests.Session is not guaranteed thread-safe, and one shared lock would
         # let a slow flush hold up the heartbeat. So each thread (caller, flush,
         # heartbeat) gets its own session. Tests may inject one shared session.
@@ -73,7 +75,7 @@ class Transport:
     def _backoff(self, attempt: int) -> float:
         """1s, 2s, 4s, ... plus up to 25% jitter."""
         base = self.backoff_base * (2**attempt)
-        return base + random.uniform(0, base * 0.25)
+        return base + self._rng.uniform(0, base * 0.25)
 
     def post(
         self,
